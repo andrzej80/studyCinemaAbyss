@@ -1,424 +1,141 @@
-## Изучите [README.md](README.md) файл и структуру проекта.
 
 ## Задание 1
 
-1. Спроектируйте to be архитектуру КиноБездны, разделив всю систему на отдельные домены и организовав интеграционное взаимодействие и единую точку вызова сервисов.
-Результат представьте в виде контейнерной диаграммы в нотации С4.
-Добавьте ссылку на файл в этот шаблон
-[ссылка на файл](ссылка)
+### Исходное состояние
+
+Сейчас КиноБездна - монолит на Go с одной базой PostgreSQL, в которой лежат данные всех доменов. Почти все вызовы синхронные, асинхронно работает только обмен с внешней рекомендательной системой через её RabbitMQ. Монолит также обращается к платёжной системе, онлайн-кинотеатрам и хранилищу S3. Зрители пользуются телефонами, ноутбуками и смарт ТВ, которым нужны разные интерфейсы и разный объём данных.
+
+### Домены
+
+У каждого доменного сервиса своя база данных. К чужим данным сервис обращается только через API или события.
+
+| Домен | За что отвечает |
+|---|---|
+| Пользователи | Регистрация, вход, профили |
+| Фильмы | Метаданные, жанры, актёры, оценки, избранное |
+| Видео | Доступ к просмотру, ссылки на видео в S3 и онлайн-кинотеатрах, история просмотров |
+| Подписки и скидки | Тарифы, скидки, срок действия, автопродление |
+| Платежи | Проведение и история платежей |
+| Рекомендации | Обмен с внешней рекомендательной системой, хранение подборок |
+| События | Приём событий через API, запись событий всех топиков в лог |
+
+На диаграмме каждому домену соответствует один сервис со своей базой данных. Исключение - домен «События»: в него входят сервис событий и Kafka, отдельной базы у него нет.
+
+Скидки остались вместе с подписками, потому что они влияют только на цену подписки.
+
+### Клиенты и единая точка вызова
+
+- **BFF.** У мобильного, ТВ и веб-приложения свой BFF. Он собирает данные нескольких сервисов в один ответ и отдаёт столько, сколько нужно устройству. Бизнес-логики в BFF нет.
+- **API Gateway.** Все BFF вызывают сервисы только через шлюз `proxy-service`. Он проверяет токен и направляет запросы `/api/*` в нужный сервис. REST API компании при этом сохраняется.
+
+### Взаимодействие сервисов
+
+- **Синхронно, REST** - когда ответ нужен сразу. Сервис видео проверяет подписку, сервис подписок создаёт платёж.
+- **Асинхронно, Kafka** - когда о событии нужно сообщить другим. Топики: `user-events`, `movie-events`, `payment-events`. Например, подписка активируется после события об успешной оплате.
+
+### ACL для внешних систем
+
+- **Рекомендательная система.** Отдельный сервис рекомендаций читает `movie-events`, передаёт их во внешнюю систему через её RabbitMQ в нужном формате и сохраняет полученные подборки. Если она недоступна, зритель видит последнюю сохранённую подборку.
+- **Онлайн-кинотеатры.** ACL - это модуль внутри сервиса видео. Он приводит API разных кинотеатров к одному виду.
+- **Платёжная система.** ACL - это модуль внутри сервиса платежей, потому что с этой системой работает только он.
+
+При смене поставщика меняется только ACL, остальные сервисы не затрагиваются.
+
+RabbitMQ и Kafka не дублируют друг друга: RabbitMQ принадлежит внешней рекомендательной системе, а Kafka связывает сервисы КиноБездны.
+
+### Переход от монолита
+
+На диаграмме показано целевое состояние, поэтому монолита на ней нет. Домены выносятся по одному по паттерну Strangler Fig: API Gateway постепенно переводит трафик с монолита на новый сервис. Первым вынесен сервис фильмов.
+
+[Диаграмма контейнеров To-Be (PlantUML)](schemas/container/CinemaAbyss_ToBe.puml)
+
 
 
 ## Задание 2
 
-### 1. Proxy
-Команда КиноБездны уже выделила сервис метаданных о фильмах movies и вам необходимо реализовать бесшовный переход с применением паттерна Strangler Fig в части реализации прокси-сервиса (API Gateway), с помощью которого можно будет постепенно переключать траффик, используя фиче-флаг.
+### Proxy
 
+[Код прокси-сервиса](src/microservices/proxy) - API Gateway на Go, единая точка вызова монолита и микросервисов. Он постепенно переводит запросы `/api/movies` с монолита на `movies-service`. Долю запросов задаёт `MOVIES_MIGRATION_PERCENT`, постепенный режим включает `GRADUAL_MIGRATION`. Запросы `/api/events` идут в сервис событий, остальные - в монолит.
 
-Реализуйте сервис на любом языке программирования в ./src/microservices/proxy.
-Конфигурация для запуска сервиса через docker-compose уже добавлена
-```yaml
-  proxy-service:
-    build:
-      context: ./src/microservices/proxy
-      dockerfile: Dockerfile
-    container_name: cinemaabyss-proxy-service
-    depends_on:
-      - monolith
-      - movies-service
-      - events-service
-    ports:
-      - "8000:8000"
-    environment:
-      PORT: 8000
-      MONOLITH_URL: http://monolith:8080
-      #монолит
-      MOVIES_SERVICE_URL: http://movies-service:8081 #сервис movies
-      EVENTS_SERVICE_URL: http://events-service:8082 
-      GRADUAL_MIGRATION: "true" # вкл/выкл простого фиче-флага
-      MOVIES_MIGRATION_PERCENT: "50" # процент миграции
-    networks:
-      - cinemaabyss-network
-```
+### Kafka
 
-- После реализации запустите postman тесты - они все должны быть зеленые.
-- Отправьте запросы к API Gateway:
-   ```bash
-   curl http://localhost:8000/api/movies
-   ```
-- Протестируйте постепенный переход, изменив переменную окружения MOVIES_MIGRATION_PERCENT в файле docker-compose.yml.
+[Код сервиса событий](src/microservices/events) - MVP на Go для проверки работы с Kafka. Он принимает события фильмов, пользователей и платежей через API, пишет их в топики, сам же читает и выводит в лог.
 
-### 2. Kafka
- Вам как архитектуру нужно также проверить гипотезу насколько просто реализовать применение Kafka в данной архитектуре.
+### Проверка
 
-Для этого нужно сделать MVP сервис events, который будет при вызове API создавать и сам же читать сообщения в топике Kafka.
+Результат `npm run test:local`: Postman-тесты монолита, `movies-service`, сервиса событий и прокси проходят без ошибок.
 
-    - Разработайте сервис на любом языке программирования с consumer'ами и producer'ами.
-    - Реализуйте простой API, при вызове которого будут создаваться события User/Payment/Movie и обрабатываться внутри сервиса с записью в лог
-    - Добавьте в docker-compose новый сервис, kafka там уже есть
+![Результат Postman-тестов](screenshots/postman-tests.png)
 
-Необходимые тесты для проверки этого API вызываются при запуске npm run test:local из папки tests/postman 
-Приложите скриншот тестов и скриншот состояния топиков Kafka http://localhost:8090 
+Топики в Kafka UI после тестов: события дошли до `movie-events`, `user-events` и `payment-events`.
 
+![Топики Kafka](screenshots/kafka-topics.png)
 
 ## Задание 3
-
-Команда начала переезд в Kubernetes для лучшего масштабирования и повышения надежности. 
-Вам, как архитектору осталось самое сложное:
- - реализовать CI/CD для сборки прокси сервиса
- - реализовать необходимые конфигурационные файлы для переключения трафика.
-
-
 ### CI/CD
 
- В папке .github/worflows доработайте деплой новых сервисов proxy и events в docker-build-push.yml , чтобы api-tests при сборке отрабатывали корректно при отправке коммита в вашу новую ветку.
+[docker-build-push.yml](.github/workflows/docker-build-push.yml) - собирает образы монолита, `movies-service`, `proxy-service` и `events-service` и публикует их в `ghcr.io`. [api-tests.yml](.github/workflows/api-tests.yml) - поднимает систему через docker compose и запускает Postman-тесты. Оба запускаются на PR в `main` и на пуш в `main`.
 
-Нужно доработать 
-```yaml
-on:
-  push:
-    branches: [ main ]
-    paths:
-      - 'src/**'
-      - '.github/workflows/docker-build-push.yml'
-  release:
-    types: [published]
-```
-и добавить необходимые шаги в блок
-```yaml
-jobs:
-  build-and-push:
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      packages: write
+### Kubernetes
 
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v3
+[Манифесты](src/kubernetes) - развёртывание системы в кластере. Для `proxy-service` и `events-service` добавлены Deployment и Service. [ingress.yaml](src/kubernetes/ingress.yaml) направляет `/api/events` в сервис событий, остальные запросы - в прокси. Доля трафика на `movies-service` задаётся в [configmap.yaml](src/kubernetes/configmap.yaml).
 
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v2
+### Проверка
 
-      - name: Log in to the Container registry
-        uses: docker/login-action@v2
-        with:
-          registry: ${{ env.REGISTRY }}
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
+Ответ `/api/movies` через Ingress и прокси. Заголовок `X-Upstream` показывает, что запрос обработал `movies-service`: в `configmap.yaml` задано 100% трафика.
 
-```
-Как только сборка отработает и в github registry появятся ваши образы, можно переходить к блоку настройки Kubernetes
-Успешным результатом данного шага является "зеленая" сборка и "зеленые" тесты
+![Список фильмов из Kubernetes](screenshots/k8s-movies.png)
 
+Логи `events-service` после `npm run test:kubernetes`: каждое событие записано в Kafka (`produced`) и прочитано обратно (`consumed`).
 
-### Proxy в Kubernetes
-
-#### Шаг 1
-Для деплоя в kubernetes необходимо залогиниться в docker registry Github'а.
-1. Создайте Personal Access Token (PAT) https://github.com/settings/tokens . Создавайте class с правом read:packages
-2. В src/kubernetes/*.yaml (event-service, monolith, movies-service и proxy-service)  отредактируйте путь до ваших образов 
-```bash
- spec:
-      containers:
-      - name: events-service
-        image: ghcr.io/ваш логин/имя репозитория/events-service:latest
-```
-3. Добавьте в секрет src/kubernetes/dockerconfigsecret.yaml в поле
-```bash
- .dockerconfigjson: значение в base64 файла ~/.docker/config.json
-```
-
-4. Если в ~/.docker/config.json нет значения для аутентификации
-```json
-{
-        "auths": {
-                "ghcr.io": {
-                       тут пусто
-                }
-        }
-}
-```
-то выполните 
-
-и добавьте
-
-```json 
- "auth": "имя пользователя:токен в base64"
-```
-
-Чтобы получить значение в base64 можно выполнить команду
-```bash
- echo -n ваш_логин:ваш_токен | base64
-```
-
-После заполнения config.json, также прогоните содержимое через base64
-
-```bash
-cat .docker/config.json | base64
-```
-
-и полученное значение добавляем в
-
-```bash
- .dockerconfigjson: значение в base64 файла ~/.docker/config.json
-```
-
-#### Шаг 2
-
-  Доработайте src/kubernetes/event-service.yaml и src/kubernetes/proxy-service.yaml
-
-  - Необходимо создать Deployment и Service 
-  - Доработайте ingress.yaml, чтобы можно было с помощью тестов проверить создание событий
-  - Выполните дальшейшие шаги для поднятия кластера:
-
-  1. Создайте namespace:
-  ```bash
-  kubectl apply -f src/kubernetes/namespace.yaml
-  ```
-  2. Создайте секреты и переменные
-  ```bash
-  kubectl apply -f src/kubernetes/configmap.yaml
-  kubectl apply -f src/kubernetes/secret.yaml
-  kubectl apply -f src/kubernetes/dockerconfigsecret.yaml
-  kubectl apply -f src/kubernetes/postgres-init-configmap.yaml
-  ```
-
-  3. Разверните базу данных:
-  ```bash
-  kubectl apply -f src/kubernetes/postgres.yaml
-  ```
-
-  На этом этапе если вызвать команду
-  ```bash
-  kubectl -n cinemaabyss get pod
-  ```
-  Вы увидите
-
-  NAME         READY   STATUS    
-  postgres-0   1/1     Running   
-
-  4. Разверните Kafka:
-  ```bash
-  kubectl apply -f src/kubernetes/kafka/kafka.yaml
-  ```
-
-  Проверьте, теперь должно быть запущено 3 пода, если что-то не так, то посмотрите логи
-  ```bash
-  kubectl -n cinemaabyss logs имя_пода (например - kafka-0)
-  ```
-
-  5. Разверните монолит:
-  ```bash
-  kubectl apply -f src/kubernetes/monolith.yaml
-  ```
-  6. Разверните микросервисы:
-  ```bash
-  kubectl apply -f src/kubernetes/movies-service.yaml
-  kubectl apply -f src/kubernetes/events-service.yaml
-  ```
-  7. Разверните прокси-сервис:
-  ```bash
-  kubectl apply -f src/kubernetes/proxy-service.yaml
-  ```
-
-  После запуска и поднятия подов вывод команды 
-  ```bash
-  kubectl -n cinemaabyss get pod
-  ```
-
-  Будет наподобие такого
-
-  NAME                              READY   STATUS    
-
-  events-service-7587c6dfd5-6whzx   1/1     Running  
-
-  kafka-0                           1/1     Running   
-
-  monolith-8476598495-wmtmw         1/1     Running  
-
-  movies-service-6d5697c584-4qfqs   1/1     Running  
-
-  postgres-0                        1/1     Running  
-
-  proxy-service-577d6c549b-6qfcv    1/1     Running  
-
-  zookeeper-0                       1/1     Running 
-
-  8. Добавим ingress
-
-  - добавьте аддон
-  ```bash
-  minikube addons enable ingress
-  ```
-  ```bash
-  kubectl apply -f src/kubernetes/ingress.yaml
-  ```
-  9. Добавьте в /etc/hosts
-  127.0.0.1 cinemaabyss.example.com
-
-  10. Вызовите
-  ```bash
-  minikube tunnel
-  ```
-  11. Вызовите https://cinemaabyss.example.com/api/movies
-  Вы должны увидеть вывод списка фильмов
-  Можно поэкспериментировать со значением   MOVIES_MIGRATION_PERCENT в src/kubernetes/configmap.yaml и убедится, что вызовы movies уходят полностью в новый сервис
-
-  12. Запустите тесты из папки tests/postman
-  ```bash
-   npm run test:kubernetes
-  ```
-  Часть тестов с health-чек упадет, но создание событий отработает.
-  Откройте логи event-service и сделайте скриншот обработки событий
-
-#### Шаг 3
-Добавьте сюда скриншота вывода при вызове https://cinemaabyss.example.com/api/movies и  скриншот вывода event-service после вызова тестов.
-
+![Логи events-service](screenshots/k8s-events-logs.png)
 
 ## Задание 4
-Для простоты дальнейшего обновления и развертывания вам как архитектуру необходимо так же реализовать helm-чарты для прокси-сервиса и проверить работу 
 
-Для этого:
-1. Перейдите в директорию helm и отредактируйте файл values.yaml
-
-```yaml
-# Proxy service configuration
-proxyService:
-  enabled: true
-  image:
-    repository: ghcr.io/db-exp/cinemaabysstest/proxy-service
-    tag: latest
-    pullPolicy: Always
-  replicas: 1
-  resources:
-    limits:
-      cpu: 300m
-      memory: 256Mi
-    requests:
-      cpu: 100m
-      memory: 128Mi
-  service:
-    port: 80
-    targetPort: 8000
-    type: ClusterIP
-```
-
-- Вместо ghcr.io/db-exp/cinemaabysstest/proxy-service напишите свой путь до образа для всех сервисов
-- для imagePullSecret проставьте свое значение (скопируйте из конфигурации kubernetes)
-  ```yaml
-  imagePullSecrets:
-      dockerconfigjson: ewoJImF1dGhzIjogewoJCSJnaGNyLmlvIjogewoJCQkiYXV0aCI6ICJaR0l0Wlhod09tZG9jRjl2UTJocVZIa3dhMWhKVDIxWmFVZHJOV2hRUW10aFVXbFZSbTVaTjJRMFNYUjRZMWM9IgoJCX0KCX0sCgkiY3JlZHNTdG9yZSI6ICJkZXNrdG9wIiwKCSJjdXJyZW50Q29udGV4dCI6ICJkZXNrdG9wLWxpbnV4IiwKCSJwbHVnaW5zIjogewoJCSIteC1jbGktaGludHMiOiB7CgkJCSJlbmFibGVkIjogInRydWUiCgkJfQoJfSwKCSJmZWF0dXJlcyI6IHsKCQkiaG9va3MiOiAidHJ1ZSIKCX0KfQ==
-  ```
-
-2. В папке ./templates/services заполните шаблоны для proxy-service.yaml и events-service.yaml (опирайтесь на свою kubernetes конфигурацию - смысл helm'а сделать шаблоны для быстрого обновления и установки)
-
-```yaml
-template:
-    metadata:
-      labels:
-        app: proxy-service
-    spec:
-      containers:
-       Тут ваша конфигурация
-```
-
-3. Проверьте установку
-Сначала удалим установку руками
+[Helm-чарт](src/kubernetes/helm) - устанавливает всю систему одной командой:
 
 ```bash
-kubectl delete all --all -n cinemaabyss
-kubectl delete  namespace cinemaabyss
+helm install cinemaabyss ./src/kubernetes/helm --namespace cinemaabyss --create-namespace
 ```
-Запустите 
+
+Для [proxy-service](src/kubernetes/helm/templates/services/proxy-service.yaml) и [events-service](src/kubernetes/helm/templates/services/events-service.yaml) добавлены шаблоны Deployment и Service. Образы, ресурсы, порты и доля трафика на `movies-service` задаются в [values.yaml](src/kubernetes/helm/values.yaml). Образы публичные, поэтому секрет не обязателен и создаётся только если передать `imagePullSecrets.dockerconfigjson`.
+
+### Проверка
+
+Релиз Helm установлен, все поды запущены.
+
+![Развёртывание через Helm](screenshots/helm-deploy.png)
+
+Ответ `/api/movies` через Ingress и прокси, запрос обработал `movies-service`.
+
+![Список фильмов после установки через Helm](screenshots/helm-movies.png)
+
+## Задание 5
+
+В кластер установлен Istio 1.32.2 (`istio-base` и `istiod`). Для пространства `cinemaabyss` включено автоматическое добавление sidecar, через него идёт трафик между сервисами.
+
+[circuit-breaker-config.yaml](src/kubernetes/circuit-breaker-config.yaml) - правила circuit breaker для `monolith` и `movies-service`:
+
+- `connectionPool` - ограничивает число соединений и очередь, лишние запросы сразу получают 503 и не доходят до сервиса.
+- `outlierDetection` - на 30 секунд исключает под, который 5 раз подряд ответил ошибкой 5xx.
+
+Лимиты выставлены для демонстрации работы circuit breaker.
+
 ```bash
-helm install cinemaabyss .\src\kubernetes\helm --namespace cinemaabyss --create-namespace
-```
-Если в процессе будет ошибка
-```code
-[2025-04-08 21:43:38,780] ERROR Fatal error during KafkaServer startup. Prepare to shutdown (kafka.server.KafkaServer)
-kafka.common.InconsistentClusterIdException: The Cluster ID OkOjGPrdRimp8nkFohYkCw doesn't match stored clusterId Some(sbkcoiSiQV2h_mQpwy05zQ) in meta.properties. The broker is trying to join the wrong cluster. Configured zookeeper.connect may be wrong.
-```
-
-Проверьте развертывание:
-```bash
-kubectl get pods -n cinemaabyss
-minikube tunnel
-```
-
-Потом вызовите 
-https://cinemaabyss.example.com/api/movies
-и приложите скриншот развертывания helm и вывода https://cinemaabyss.example.com/api/movies
-
-
-# Задание 5
-Компания планирует активно развиваться и для повышения надежности, безопасности, реализации сетевых паттернов типа Circuit Breaker и канареечного деплоя вам как архитектору необходимо развернуть istio и настроить circuit breaker для monolith и movies сервисов.
-
-```bash
-
-helm repo add istio https://istio-release.storage.googleapis.com/charts
-helm repo update
-
-helm install istio-base istio/base -n istio-system --set defaultRevision=default --create-namespace
-helm install istio-ingressgateway istio/gateway -n istio-system
-helm install istiod istio/istiod -n istio-system --wait
-
-helm install cinemaabyss .\src\kubernetes\helm --namespace cinemaabyss --create-namespace
-
 kubectl label namespace cinemaabyss istio-injection=enabled --overwrite
-
-kubectl get namespace -L istio-injection
-
-kubectl apply -f .\src\kubernetes\circuit-breaker-config.yaml -n cinemaabyss
-
+kubectl rollout restart deployment -n cinemaabyss
+kubectl apply -f src/kubernetes/circuit-breaker-config.yaml -n cinemaabyss
 ```
 
-Тестирование
+### Проверка
 
-# fortio
-```bash
-kubectl apply -f https://raw.githubusercontent.com/istio/istio/release-1.25/samples/httpbin/sample-client/fortio-deploy.yaml -n cinemaabyss
-```
+Нагрузка на `movies-service` через `fortio`: 500 запросов в 50 потоков.
 
-# Get the fortio pod name
-```bash
-FORTIO_POD=$(kubectl get pod -n cinemaabyss | grep fortio | awk '{print $1}')
+| | Код 200 | Код 503 |
+|---|---|---|
+| Без circuit breaker | 500 (100%) | 0 |
+| С circuit breaker | 15 (3%) | 485 (97%) |
 
-kubectl exec -n cinemaabyss $FORTIO_POD -c fortio -- fortio load -c 50 -qps 0 -n 500 -loglevel Warning http://movies-service:8081/api/movies
-```
-Например,
+Счётчик `upstream_rq_pending_overflow` показывает, сколько запросов отклонил circuit breaker. На скриншоте он накоплен за два запуска.
 
-```bash
-kubectl exec -n cinemaabyss fortio-deploy-b6757cbbb-7c9qg  -c fortio -- fortio load -c 50 -qps 0 -n 500 -loglevel Warning http://movies-service:8081/api/movies
-```
-
-Вывод будет типа такого
-
-```bash
-IP addresses distribution:
-10.106.113.46:8081: 421
-Code 200 : 79 (15.8 %)
-Code 500 : 22 (4.4 %)
-Code 503 : 399 (79.8 %)
-```
-Можно еще проверить статистику
-
-```bash
-kubectl exec -n cinemaabyss fortio-deploy-b6757cbbb-7c9qg -c istio-proxy -- pilot-agent request GET stats | grep movies-service | grep pending
-```
-
-И там смотрим 
-
-```bash
-cluster.outbound|8081||movies-service.cinemaabyss.svc.cluster.local;.upstream_rq_pending_total: 311 - столько раз срабатывал circuit breaker
-You can see 21 for the upstream_rq_pending_overflow value which means 21 calls so far have been flagged for circuit breaking.
-```
-
-Приложите скриншот работы circuit breaker'а
-
-Удаляем все
-```bash
-istioctl uninstall --purge
-kubectl delete namespace istio-system
-kubectl delete all --all -n cinemaabyss
-kubectl delete namespace cinemaabyss
-```
+![Работа circuit breaker](screenshots/circuit-breaker.png)

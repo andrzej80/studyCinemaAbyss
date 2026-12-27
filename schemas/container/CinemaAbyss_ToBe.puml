@@ -1,0 +1,92 @@
+@startuml CinemaAbyss_ToBe
+!include https://raw.githubusercontent.com/plantuml-stdlib/C4-PlantUML/master/C4_Container.puml
+
+title Диаграмма контейнеров: КиноБездна, To-Be
+
+LAYOUT_TOP_DOWN()
+LAYOUT_WITH_LEGEND()
+
+Person(viewer, "Зритель", "Смотрит и оценивает фильмы, собирает избранное, оплачивает подписку")
+
+System_Boundary(cinemaabyss, "КиноБездна") {
+  Container(mobile_app, "Мобильное приложение", "iOS, Android", "Интерфейс для телефонов и планшетов")
+  Container(tv_app, "Приложение для смарт ТВ", "Tizen, webOS, Android TV", "Интерфейс для большого экрана и пульта")
+  Container(web_app, "Веб-приложение", "SPA, TypeScript", "Интерфейс для доступа через браузер")
+
+  Container(mobile_bff, "Mobile BFF", "Go", "Компактные ответы, небольшие страницы и постеры")
+  Container(tv_bff, "TV BFF", "Go", "Готовые подборки для экрана, крупные постеры")
+  Container(web_bff, "Web BFF", "Go", "Полные карточки фильмов")
+
+  Container(gateway, "API Gateway", "Go, proxy-service", "Единая точка вызова сервисов: маршрутизация /api/*, проверка токена")
+
+  Container(users, "Сервис пользователей", "Go", "Регистрация, вход, профили")
+  ContainerDb(users_db, "БД пользователей", "PostgreSQL", "Пользователи")
+
+  Container(movies, "Сервис фильмов", "Go, movies-service", "Метаданные, жанры, актёры, оценки, избранное")
+  ContainerDb(movies_db, "БД фильмов", "PostgreSQL", "Фильмы, жанры, актёры, оценки, избранное")
+
+  Container(video, "Сервис видео", "Go", "Проверяет доступ, выдаёт ссылку на видео, хранит историю просмотров, внутри ACL к онлайн-кинотеатрам")
+  ContainerDb(video_db, "БД видео", "PostgreSQL", "Сведения о видеофайлах, просмотры")
+
+  Container(subscriptions, "Сервис подписок", "Go", "Тарифы, скидки, срок действия, автопродление")
+  ContainerDb(subscriptions_db, "БД подписок", "PostgreSQL", "Подписки, скидки")
+
+  Container(payments, "Сервис платежей", "Go", "Платежи и их история, внутри ACL к платёжной системе")
+  ContainerDb(payments_db, "БД платежей", "PostgreSQL", "Платежи")
+
+  Container(recommendations, "Сервис рекомендаций (ACL)", "Go", "Переводит события и подборки между моделью КиноБездны и форматом внешней системы")
+  ContainerDb(recommendations_db, "БД рекомендаций", "PostgreSQL", "Последние подборки пользователей")
+
+  Container(events, "Сервис событий", "Go, events-service", "Принимает события через API, читает все топики и пишет события в лог")
+  ContainerQueue(kafka, "Брокер сообщений", "Kafka", "Топики user-events, movie-events, payment-events")
+}
+
+System_Ext(recommendation_system, "Рекомендательная система", "Составляет подборки фильмов")
+System_Ext(payment_provider, "Платёжная система", "Списывает деньги с карт")
+System_Ext(online_cinemas, "Онлайн-кинотеатры", "Предоставляют фильмы для просмотра по единой подписке")
+System_Ext(video_storage, "S3", "Хранит видеофайлы КиноБездны")
+
+Rel(viewer, mobile_app, "Пользуется на телефоне")
+Rel(viewer, tv_app, "Пользуется на телевизоре")
+Rel(viewer, web_app, "Пользуется в браузере")
+
+Rel(mobile_app, mobile_bff, "Отправляет запросы", "HTTPS/JSON")
+Rel(tv_app, tv_bff, "Отправляет запросы", "HTTPS/JSON")
+Rel(web_app, web_bff, "Отправляет запросы", "HTTPS/JSON")
+
+Rel(mobile_bff, gateway, "Вызывает API", "REST/JSON")
+Rel(tv_bff, gateway, "Вызывает API", "REST/JSON")
+Rel(web_bff, gateway, "Вызывает API", "REST/JSON")
+
+Rel(gateway, users, "/api/users", "REST/JSON")
+Rel(gateway, movies, "/api/movies", "REST/JSON")
+Rel(gateway, video, "/api/videos", "REST/JSON")
+Rel(gateway, subscriptions, "/api/subscriptions", "REST/JSON")
+Rel(gateway, payments, "/api/payments", "REST/JSON")
+Rel(gateway, recommendations, "/api/recommendations", "REST/JSON")
+Rel(gateway, events, "/api/events", "REST/JSON")
+
+Rel(users, users_db, "Читает и пишет", "SQL")
+Rel(movies, movies_db, "Читает и пишет", "SQL")
+Rel(video, video_db, "Читает и пишет", "SQL")
+Rel(video, video_storage, "Сохраняет и читает видеофайлы", "S3 API")
+Rel(video, online_cinemas, "Получает ссылки на просмотр", "HTTPS")
+Rel(subscriptions, subscriptions_db, "Читает и пишет", "SQL")
+Rel(payments, payments_db, "Читает и пишет", "SQL")
+Rel(recommendations, recommendations_db, "Читает и пишет", "SQL")
+
+Rel(video, subscriptions, "Проверяет подписку", "REST/JSON")
+Rel(subscriptions, payments, "Создаёт платёж со скидкой", "REST/JSON")
+Rel_D(payments, payment_provider, "Проводит оплату", "HTTPS")
+BiRel(recommendations, recommendation_system, "Передаёт действия пользователей, получает подборки", "RabbitMQ")
+
+Rel(users, kafka, "Публикует user-events", "Kafka")
+Rel(movies, kafka, "Публикует movie-events: оценки, избранное", "Kafka")
+Rel(video, kafka, "Публикует movie-events: просмотры", "Kafka")
+Rel(payments, kafka, "Публикует payment-events", "Kafka")
+Rel(kafka, subscriptions, "Доставляет payment-events", "Kafka")
+Rel(kafka, recommendations, "Доставляет movie-events", "Kafka")
+BiRel(events, kafka, "Публикует события из API, читает все топики", "Kafka")
+
+Lay_D(payments_db, payment_provider)
+@enduml
